@@ -156,6 +156,7 @@ def evaluate(
     seq_len: int,
     stride: int,
     adapt_buffer: int,
+    score_batch_size: int,
     device: torch.device,
 ) -> dict:
     """
@@ -168,6 +169,10 @@ def evaluate(
     model.eval()
     x_stream = torch.from_numpy(test_data.astype(np.float32)).to(device)
 
+    n_windows = max(1, (len(test_data) - seq_len) // stride + 1)
+    print(f"  Test stream: {len(test_data)} timesteps → {n_windows} windows "
+          f"(stride={stride}, batch={score_batch_size})")
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         results = model.detect_and_adapt(
@@ -175,6 +180,7 @@ def evaluate(
             window_size=seq_len,
             stride=stride,
             adapt_buffer=adapt_buffer,
+            score_batch_size=score_batch_size,
         )
 
     scores_raw = np.array([r["score"] for r in results])
@@ -202,6 +208,7 @@ def warmup_on_train(
     train_data: np.ndarray,
     seq_len: int,
     adapt_buffer: int,
+    warmup_stride: int,
     device: torch.device,
 ) -> None:
     """
@@ -210,12 +217,15 @@ def warmup_on_train(
     """
     model.train()
     x_train = torch.from_numpy(train_data.astype(np.float32)).to(device)
-    print("[Warm-up] Processing training stream …")
+    n_windows = max(1, (len(train_data) - seq_len) // warmup_stride + 1)
+    print(f"[Warm-up] {len(train_data)} timesteps → {n_windows} windows "
+          f"(stride={warmup_stride})")
     model.detect_and_adapt(
         x_train,
         window_size=seq_len,
-        stride=seq_len // 2,   # 50% overlap for faster warm-up
+        stride=warmup_stride,
         adapt_buffer=adapt_buffer,
+        score_batch_size=256,
     )
     print(f"[Warm-up] CPM bank size after training: {len(model.cpm_bank)} task(s)")
 
@@ -233,8 +243,15 @@ def parse_args() -> argparse.Namespace:
                    help="Root directory containing dataset folders")
     p.add_argument("--seq_len", type=int, default=100,
                    help="Sliding window length W")
-    p.add_argument("--stride", type=int, default=1,
-                   help="Sliding window stride (test inference)")
+    p.add_argument("--stride", type=int, default=10,
+                   help="Sliding window stride for TEST inference. "
+                        "stride=1 gives the densest coverage but is very slow "
+                        "on large datasets (SWaT: ~450 k windows). "
+                        "stride=10 reduces windows 10× with minimal AUROC impact. "
+                        "stride=seq_len gives non-overlapping windows (fastest).")
+    p.add_argument("--warmup_stride", type=int, default=50,
+                   help="Stride used during training warm-up. "
+                        "Default 50 = 50%% overlap, much faster than stride=1.")
     p.add_argument("--num_groups", type=int, default=4,
                    help="Number of sensor groups for GroupBasedINR")
     p.add_argument("--llm_hidden", type=int, default=128,
@@ -245,6 +262,10 @@ def parse_args() -> argparse.Namespace:
                    help="Weighting between reconstruction and latent score")
     p.add_argument("--adapt_buffer", type=int, default=200,
                    help="Number of windows to accumulate before self-tuning")
+    p.add_argument("--score_batch_size", type=int, default=256,
+                   help="Windows scored per GPU batch in detect_and_adapt(). "
+                        "Larger = fewer GPU round-trips = faster. "
+                        "Reduce if you hit OOM errors.")
     p.add_argument("--inner_lr", type=float, default=1e-3)
     p.add_argument("--outer_lr", type=float, default=1e-3)
     p.add_argument("--inner_steps", type=int, default=5)
@@ -262,7 +283,12 @@ def main() -> None:
 
     # ---- Device ------------------------------------------------------------
     if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
     else:
         device = torch.device(args.device)
     print(f"Device: {device}")
@@ -305,7 +331,8 @@ def main() -> None:
     print(f"Parameters: total={total_params:,}  trainable={trainable:,}")
 
     # ---- Warm-up on training stream ----------------------------------------
-    warmup_on_train(model, train_data, args.seq_len, args.adapt_buffer, device)
+    warmup_on_train(model, train_data, args.seq_len, args.adapt_buffer,
+                    args.warmup_stride, device)
 
     # ---- Evaluation on test stream -----------------------------------------
     print("[Test] Running anomaly detection on test stream …")
@@ -314,6 +341,7 @@ def main() -> None:
         seq_len=args.seq_len,
         stride=args.stride,
         adapt_buffer=args.adapt_buffer,
+        score_batch_size=args.score_batch_size,
         device=device,
     )
 

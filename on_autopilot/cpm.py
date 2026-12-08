@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+import numpy as np
 
 from .models import PromptModule
 
@@ -139,6 +140,9 @@ class CPMMemoryBank:
         fps_samples: int = 32,
         coreset_size: int = 64,
         device: torch.device = torch.device("cpu"),
+        key_mode: str = "fps",
+        input_dim: int = 38,
+        seq_len: int = 100,
     ):
         self.key_dim = key_dim
         self.prompt_dim = prompt_dim
@@ -146,9 +150,46 @@ class CPMMemoryBank:
         self.fps_samples = fps_samples
         self.coreset_size = coreset_size
         self.device = device
+        self.key_mode = key_mode  # "fps" | "stats"
+        self.input_dim = input_dim
+        self.seq_len = seq_len
 
         # Bank: list of dicts with keys 'key', 'prompt', 'kn', 'theta'
         self._bank: List[dict] = []
+
+        # Fixed random projection for stats-based keys.
+        # Feature groups (each of size input_dim = d):
+        #   (1) channel means, (2) channel stds,
+        #   (3) low-freq power ratio, (4) high-freq power ratio,
+        #   (5) lag-1 autocorrelation, (6) kurtosis
+        # Total feat_dim = 6 * input_dim
+        # Feature dims per key_mode:
+        #   mean          : d  (means only)
+        #   mean_std      : 2d (means + stds)
+        #   mean_std_freq : 4d (means + stds + lo_r + hi_r)
+        #   stats         : 6d (means + stds + lo_r + hi_r + ac1 + kurt)
+        _feat_dim_map = {
+            "mean": input_dim,
+            "mean_std": 2 * input_dim,
+            "mean_std_freq": 4 * input_dim,
+            "stats": 6 * input_dim,
+            "stats_blocknorm": 6 * input_dim,   # same projection as "stats"
+        }
+        if key_mode in _feat_dim_map:
+            feat_dim = _feat_dim_map[key_mode]
+            rng = np.random.RandomState(2025)
+            proj = rng.randn(feat_dim, key_dim).astype(np.float32)
+            # QR-orthonormalise for better isotropy
+            proj, _ = np.linalg.qr(proj if feat_dim >= key_dim
+                                   else proj.T)
+            if feat_dim < key_dim:
+                proj = proj.T
+            proj = proj[:feat_dim, :key_dim]
+            self._key_proj: torch.Tensor = torch.from_numpy(proj)  # (feat_dim, key_dim)
+        elif key_mode == "random":
+            # Fixed random unit vector — domain-agnostic baseline
+            rng = np.random.RandomState(2025)
+            self._random_key_seed = rng
 
     # ------------------------------------------------------------------
     # Core operations
@@ -160,22 +201,201 @@ class CPMMemoryBank:
     def is_empty(self) -> bool:
         return len(self._bank) == 0
 
-    def generate_key(self, Z: torch.Tensor) -> torch.Tensor:
+    def generate_key(
+        self,
+        Z: Optional[torch.Tensor] = None,
+        x_raw: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
-        Generate task key k_query from INR latent Z via Furthest Point Sampling.
+        Generate task key k_query.
 
-        Parameters
-        ----------
-        Z : (N, D) or (B, W, D)  INR latent embeddings
+        key_mode='stats' : Statistical fingerprint (6 feature groups) — Ours.
+        key_mode='mean'  : Channel means only — minimal baseline.
+        key_mode='random': Fixed random unit vector — domain-agnostic baseline.
+        key_mode='fps'   : FPS on INR latent Z — latent-space baseline.
 
         Returns
         -------
-        k_query : (D,)  mean of FPS-selected points
+        k_query : (key_dim,) — L2-normalised key vector
         """
-        if Z.dim() == 3:
-            Z = Z.reshape(-1, Z.shape[-1])  # (B*W, D)
-        pts = furthest_point_sampling(Z.detach(), self.fps_samples)  # (fps, D)
-        return pts.mean(0)  # (D,)
+        if self.key_mode == "stats":
+            assert x_raw is not None, "x_raw required for key_mode='stats'"
+            return self._stats_key(x_raw)
+        elif self.key_mode == "stats_blocknorm":
+            assert x_raw is not None, "x_raw required for key_mode='stats_blocknorm'"
+            return self._stats_blocknorm_key(x_raw)
+        elif self.key_mode == "mean":
+            assert x_raw is not None, "x_raw required for key_mode='mean'"
+            return self._mean_key(x_raw)
+        elif self.key_mode == "mean_std":
+            assert x_raw is not None, "x_raw required for key_mode='mean_std'"
+            return self._mean_std_key(x_raw)
+        elif self.key_mode == "mean_std_freq":
+            assert x_raw is not None, "x_raw required for key_mode='mean_std_freq'"
+            return self._mean_std_freq_key(x_raw)
+        elif self.key_mode == "random":
+            # Returns a deterministic random unit vector — same every call
+            # (simulates a key that carries no domain information)
+            v = torch.randn(self.key_dim, generator=torch.Generator().manual_seed(42))
+            return F.normalize(v, dim=0).to(
+                x_raw.device if x_raw is not None else
+                (Z.device if Z is not None else torch.device("cpu"))
+            )
+        else:  # fps
+            assert Z is not None, "Z required for key_mode='fps'"
+            if Z.dim() == 3:
+                Z = Z.reshape(-1, Z.shape[-1])
+            pts = furthest_point_sampling(Z.detach(), self.fps_samples)
+            return pts.mean(0)
+
+    def _stats_key(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """
+        Domain-discriminative key from raw MTS statistics.
+
+        Extracts four groups of per-channel features that capture the
+        temporal signature of a regime independently of the model weights:
+          (1) channel means       — DC level / operating point
+          (2) channel stds        — amplitude / variability
+          (3) low-freq power ratio — slow trends (0..W/3 bins)
+          (4) high-freq power ratio — rapid fluctuations (2W/3..W bins)
+
+        These statistics are genuinely different across sensor domains
+        (server machines vs spacecraft vs industrial actuators) even after
+        z-score normalisation, because the temporal structure differs.
+
+        Parameters
+        ----------
+        x_raw : (W, d) | (N, W, d) | (B*W, d)
+            Raw (normalised) MTS windows for the current regime.
+
+        Returns
+        -------
+        key : (key_dim,) — L2-normalised
+        """
+        x = x_raw.detach().float()
+
+        # --- reshape to (N, W, d) ----------------------------------------
+        if x.dim() == 2:
+            # Could be (W, d) single window or (N*W, d) flattened batch.
+            # Treat as (N=1, W, d) and use all rows.
+            x = x.unsqueeze(0)           # (1, W, d)  or  might be wrong shape
+        # x: (N, W, d)
+        N, W, d = x.shape
+
+        # --- (1) & (2) channel statistics per window, then average ----------
+        mu  = x.mean(dim=1)             # (N, d)
+        sig = x.std(dim=1) + 1e-8      # (N, d)
+
+        # --- (3) & (4) FFT power bands along time axis -----------------------
+        xf    = torch.fft.rfft(x, dim=1)        # (N, W//2+1, d)
+        power = xf.abs().pow(2)                  # (N, W//2+1, d)
+        n_f   = power.shape[1]
+        lo    = power[:, :max(1, n_f // 3), :].mean(dim=1)   # (N, d) low-freq
+        hi    = power[:, max(1, 2*n_f//3):, :].mean(dim=1)   # (N, d) high-freq
+        tot   = power.mean(dim=1) + 1e-8                      # (N, d)
+        lo_r  = lo / tot   # low-freq power ratio
+        hi_r  = hi / tot   # high-freq power ratio
+
+        # --- (5) lag-1 autocorrelation (temporal dependency structure) -------
+        # ac1_i = E[x_{t+1,i} * x_{t,i}]  — captures sensor dynamics
+        ac1 = (x[:, 1:, :] * x[:, :-1, :]).mean(dim=1)   # (N, d)
+
+        # --- (6) kurtosis (tail heaviness / spike characteristics) ----------
+        x_c  = x - mu.unsqueeze(1)                        # centred
+        mu4  = (x_c.pow(4)).mean(dim=1)                   # (N, d)
+        kurt = mu4 / (sig.pow(4) + 1e-8)                  # (N, d)
+        # clamp to avoid extreme outliers dominating the key
+        kurt = kurt.clamp(-10.0, 10.0)
+
+        # --- average over N windows, then concatenate -----------------------
+        feat = torch.cat([
+            mu.mean(0),    # (d,)
+            sig.mean(0),   # (d,)
+            lo_r.mean(0),  # (d,)
+            hi_r.mean(0),  # (d,)
+            ac1.mean(0),   # (d,)
+            kurt.mean(0),  # (d,)
+        ], dim=0)          # (6*d,)
+
+        # --- project to key_dim and L2-normalise ----------------------------
+        proj = self._key_proj.to(x.device)   # (6*d, key_dim)
+        key  = feat @ proj                    # (key_dim,)
+        return F.normalize(key, dim=0)
+
+    def _stats_blocknorm_key(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """
+        Same six feature groups as `_stats_key`, each L2-normalised before
+        concatenation.
+
+        `_stats_key` concatenates the groups at their raw scales, so the
+        largest-norm groups (low-frequency power ratio, kurtosis) dominate the
+        cosine similarity and can bury the group that actually separates two
+        regimes. Opt-in: the default key_mode="stats" is unchanged, and every
+        result reported with it was produced by `_stats_key`.
+        See fingerprint_blocknorm_check.py.
+        """
+        x = x_raw.detach().float()
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        mu = x.mean(dim=1)
+        sig = x.std(dim=1) + 1e-8
+        power = torch.fft.rfft(x, dim=1).abs().pow(2)
+        n_f = power.shape[1]
+        lo = power[:, :max(1, n_f // 3), :].mean(dim=1)
+        hi = power[:, max(1, 2 * n_f // 3):, :].mean(dim=1)
+        tot = power.mean(dim=1) + 1e-8
+        ac1 = (x[:, 1:, :] * x[:, :-1, :]).mean(dim=1)
+        x_c = x - mu.unsqueeze(1)
+        kurt = ((x_c.pow(4)).mean(dim=1) / (sig.pow(4) + 1e-8)).clamp(-10.0, 10.0)
+        groups = [mu.mean(0), sig.mean(0), (lo / tot).mean(0), (hi / tot).mean(0),
+                  ac1.mean(0), kurt.mean(0)]
+        feat = torch.cat([F.normalize(g, dim=0) for g in groups], dim=0)
+        key = feat @ self._key_proj.to(x.device)
+        return F.normalize(key, dim=0)
+
+    def _mean_key(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """Channel-means-only key (ablation baseline)."""
+        x = x_raw.detach().float()
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        mu = x.mean(dim=1).mean(dim=0)       # (d,)
+        proj = self._key_proj.to(x.device)   # (d, key_dim)
+        key  = mu @ proj
+        return F.normalize(key, dim=0)
+
+    def _mean_std_key(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """Mean + Std key (2-group ablation)."""
+        x = x_raw.detach().float()
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        N, W, d = x.shape
+        mu  = x.mean(dim=1).mean(dim=0)          # (d,)
+        sig = (x.std(dim=1) + 1e-8).mean(dim=0)  # (d,)
+        feat = torch.cat([mu, sig], dim=0)         # (2d,)
+        proj = self._key_proj.to(x.device)
+        return F.normalize(feat @ proj, dim=0)
+
+    def _mean_std_freq_key(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """Mean + Std + Freq-bands key (4-group ablation)."""
+        x = x_raw.detach().float()
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        N, W, d = x.shape
+        mu  = x.mean(dim=1)              # (N, d)
+        sig = x.std(dim=1) + 1e-8       # (N, d)
+        xf    = torch.fft.rfft(x, dim=1)
+        power = xf.abs().pow(2)
+        n_f   = power.shape[1]
+        lo    = power[:, :max(1, n_f // 3), :].mean(dim=1)
+        hi    = power[:, max(1, 2*n_f//3):, :].mean(dim=1)
+        tot   = power.mean(dim=1) + 1e-8
+        lo_r  = lo / tot
+        hi_r  = hi / tot
+        feat = torch.cat([
+            mu.mean(0), sig.mean(0), lo_r.mean(0), hi_r.mean(0)
+        ], dim=0)   # (4d,)
+        proj = self._key_proj.to(x.device)
+        return F.normalize(feat @ proj, dim=0)
 
     def detect_drift(self, k_query: torch.Tensor) -> Tuple[bool, int, float]:
         """
@@ -194,7 +414,7 @@ class CPMMemoryBank:
         if self.is_empty():
             return True, -1, 0.0
 
-        keys = torch.stack([e["key"] for e in self._bank], dim=0)  # (M, D)
+        keys = torch.stack([e["key"] for e in self._bank], dim=0).to(k_query.device)  # (M, D)
         sims = F.cosine_similarity(
             k_query.unsqueeze(0).expand(len(keys), -1), keys, dim=1
         )  # (M,)

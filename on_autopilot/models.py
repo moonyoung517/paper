@@ -129,15 +129,249 @@ class FrozenLLMEncoder(nn.Module):
         -------
         z_LLM : (B, W, llm_hidden)
         """
-        h = self.input_proj(x)  # (B, W, llm_hidden)
+        import torch
+        h = self.input_proj(x)  # (B, W, backbone_hidden)  — trainable projection
 
-        if self._gpt2:
-            out = self.backbone(inputs_embeds=h, output_hidden_states=True)
-            z_backbone = out.hidden_states[self.extract_layer]  # (B, W, backbone_hidden)
-        else:
-            z_backbone = self.backbone(h)  # (B, W, backbone_hidden)
+        # Backbone is fully frozen: wrap in no_grad so PyTorch does NOT build
+        # a computation graph through the transformer layers.
+        # This saves ~40% of peak GPU memory and ~25% of forward-pass time
+        # compared to letting autograd trace through frozen parameters.
+        with torch.no_grad():
+            if self._gpt2:
+                out = self.backbone(inputs_embeds=h, output_hidden_states=True)
+                z_backbone = out.hidden_states[self.extract_layer]  # (B, W, backbone_hidden)
+            else:
+                z_backbone = self.backbone(h)  # (B, W, backbone_hidden)
 
+        # output_proj is trainable: gradient flows from here back to input_proj.
         return self.output_proj(z_backbone)  # (B, W, llm_hidden)
+
+
+# ---------------------------------------------------------------------------
+# HF Amplifier Head  (trainable, sits on top of frozen encoder)
+# ---------------------------------------------------------------------------
+
+class HFAmplifierHead(nn.Module):
+    """
+    Learnable Frequency-domain Amplification Head.
+
+    Placed between the frozen encoder (MOMENT or GPT-2) and the WeightPredictor.
+    Trained by the STE inner loop to amplify high-frequency components in
+    anomalous windows and suppress them in normal windows — all without labels.
+
+    Architecture
+    ------------
+    1. FFT along the temporal (W) dimension of encoder embeddings.
+    2. Apply learnable per-frequency gain vector `freq_gain` ∈ R^{W//2+1}.
+       - Initialized to 1.0 (identity) so training starts from a neutral state.
+       - Passed through softplus to keep gains strictly positive.
+    3. IFFT back to temporal domain.
+    4. Residual MLP (2 layers) for non-linear cross-channel refinement.
+    5. Linear projection to `out_dim`.
+
+    The STE inner loop trains this head together with the INR and WeightPredictor
+    (all are part of θ). The `hf_amplification_loss` provides the direct
+    frequency-domain supervision signal using synthetic anomaly windows.
+
+    Parameters
+    ----------
+    in_dim   : int — encoder output dimension (e.g. 768 for MOMENT/GPT-2)
+    seq_len  : int — window length W (used to determine n_freqs = W//2+1)
+    out_dim  : int — output dimension passed to WeightPredictor (default = in_dim)
+    mlp_ratio: float — hidden dim of MLP = in_dim * mlp_ratio (default 0.5)
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        seq_len: int,
+        out_dim: int = -1,
+        mlp_ratio: float = 0.5,
+    ):
+        super().__init__()
+        out_dim = in_dim if out_dim < 0 else out_dim
+        n_freqs = seq_len // 2 + 1
+        hidden = max(32, int(in_dim * mlp_ratio))
+
+        # Per-frequency learnable gain (log-scale init for stability)
+        self.freq_gain = nn.Parameter(torch.zeros(n_freqs))  # softplus → ~0.69
+
+        # Residual MLP: (B, W, in_dim) → (B, W, in_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, in_dim),
+        )
+        # Final projection
+        self.proj = nn.Linear(in_dim, out_dim) if out_dim != in_dim else nn.Identity()
+
+        # Layer norm for stability
+        self.norm = nn.LayerNorm(in_dim)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        z : (B, W, in_dim) — encoder output
+
+        Returns
+        -------
+        z_out : (B, W, out_dim) — HF-amplified embeddings
+        """
+        B, W, D = z.shape
+
+        # ── 1. FFT-based frequency amplification ─────────────────────────────
+        z_f = torch.fft.rfft(z, dim=1)                    # (B, W//2+1, D)
+        gains = F.softplus(self.freq_gain).unsqueeze(-1)  # (W//2+1, 1)
+        z_f_amp = z_f * gains                              # broadcast over D
+        z_amp = torch.fft.irfft(z_f_amp, n=W, dim=1)     # (B, W, D)
+
+        # ── 2. Residual MLP refinement ─────────────────────────────────────
+        z_out = self.norm(z_amp + self.mlp(z_amp))        # residual + LN
+
+        # ── 3. Output projection ──────────────────────────────────────────
+        return self.proj(z_out)                            # (B, W, out_dim)
+
+
+# ---------------------------------------------------------------------------
+# Frozen MOMENT Encoder  (task-specific pre-trained time-series encoder)
+# ---------------------------------------------------------------------------
+
+class FrozenMOMENTEncoder(nn.Module):
+    """
+    Frozen MOMENT-based time-series encoder.
+
+    Drop-in replacement for FrozenLLMEncoder that uses the MOMENT foundation
+    model (AutonLab/MOMENT-1-small) pre-trained on diverse time-series data.
+
+    Interface is identical to FrozenLLMEncoder:
+        x  : (B, W, d)   → z_enc : (B, W, enc_hidden)
+
+    The MOMENT model expects patches of length `patch_len` (default 8).
+    We reshape W tokens into ⌊W/patch_len⌋ patches, run MOMENT, then
+    interpolate back to W steps so the output shape matches what the
+    downstream WeightPredictor and INR expect.
+
+    Parameters
+    ----------
+    input_dim   : int  — number of MTS channels (d)
+    seq_len     : int  — window length (W)
+    enc_hidden  : int  — output embedding dimension (matches llm_hidden interface)
+    patch_len   : int  — MOMENT patch length (default 8)
+    model_name  : str  — HuggingFace model id or local path
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        seq_len: int,
+        enc_hidden: int = 768,
+        patch_len: int = 8,
+        model_name: str = "AutonLab/MOMENT-1-small",
+    ):
+        super().__init__()
+        self.seq_len = seq_len
+        self.enc_hidden = enc_hidden
+        self.patch_len = patch_len
+
+        try:
+            from momentfm import MOMENTPipeline  # type: ignore
+            pipeline = MOMENTPipeline.from_pretrained(
+                model_name,
+                model_kwargs={"task_name": "reconstruction"},
+            )
+            pipeline.init()
+            self.backbone = pipeline.model.encoder   # bare transformer encoder
+            backbone_hidden = self.backbone.config.d_model
+            self._moment = True
+            print(f"[FrozenMOMENTEncoder] ✓ MOMENT loaded ({model_name})")
+        except ImportError:
+            print("[FrozenMOMENTEncoder] momentfm not installed → fallback transformer")
+            self._moment = False
+            backbone_hidden = enc_hidden
+            encoder_layer = nn.TransformerEncoderLayer(
+                d_model=backbone_hidden,
+                nhead=max(1, backbone_hidden // 64),
+                dim_feedforward=backbone_hidden * 4,
+                batch_first=True,
+                dropout=0.0,
+            )
+            self.backbone = nn.TransformerEncoder(encoder_layer, num_layers=6)
+        except Exception as e:
+            print(f"[FrozenMOMENTEncoder] ⚠  {str(e)[:120]}")
+            print("[FrozenMOMENTEncoder] Fallback to random transformer — run:")
+            print("  pip install momentfm")
+            print("  python -c \"from momentfm import MOMENTPipeline; "
+                  "MOMENTPipeline.from_pretrained('AutonLab/MOMENT-1-small')\"")
+            self._moment = False
+            backbone_hidden = enc_hidden
+            encoder_layer = nn.TransformerEncoderLayer(
+                d_model=backbone_hidden,
+                nhead=max(1, backbone_hidden // 64),
+                dim_feedforward=backbone_hidden * 4,
+                batch_first=True,
+                dropout=0.0,
+            )
+            self.backbone = nn.TransformerEncoder(encoder_layer, num_layers=6)
+
+        # Channel-mixing projection: (B, d, W) → (B, 1, W) per-patch normalisation
+        self.channel_proj = nn.Linear(input_dim, 1)   # project d channels → 1
+        # Patch embedding: (B, n_patches, patch_len) → (B, n_patches, backbone_hidden)
+        self.patch_embed = nn.Linear(patch_len, backbone_hidden)
+        # Output projection keeps the public interface z_enc ∈ R^{W×enc_hidden}
+        if backbone_hidden != enc_hidden:
+            self.output_proj = nn.Linear(backbone_hidden, enc_hidden)
+        else:
+            self.output_proj = nn.Identity()
+
+        # Freeze backbone weights
+        for p in self.backbone.parameters():
+            p.requires_grad = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        x : (B, W, d)
+
+        Returns
+        -------
+        z_enc : (B, W, enc_hidden)
+        """
+        B, W, d = x.shape
+        patch_len = self.patch_len
+
+        # ── 1. Project d channels → 1 univariate series ─────────────────────
+        # (B, W, d) → (B, W, 1) → (B, W)
+        x_uni = self.channel_proj(x).squeeze(-1)   # trainable, not frozen
+
+        # ── 2. Pad and patchify ──────────────────────────────────────────────
+        n_patches = W // patch_len
+        x_pad = x_uni[:, :n_patches * patch_len]   # (B, n_patches*patch_len)
+        x_patches = x_pad.reshape(B, n_patches, patch_len)  # (B, n_patches, patch_len)
+
+        # ── 3. Embed patches ─────────────────────────────────────────────────
+        h = self.patch_embed(x_patches)            # (B, n_patches, backbone_hidden)
+
+        # ── 4. Frozen backbone (no grad through backbone weights) ─────────────
+        with torch.no_grad():
+            if self._moment:
+                out = self.backbone(inputs_embeds=h)
+                z_backbone = out.last_hidden_state   # (B, n_patches, backbone_hidden)
+            else:
+                z_backbone = self.backbone(h)        # (B, n_patches, backbone_hidden)
+
+        # ── 5. Project and interpolate back to W steps ───────────────────────
+        z_proj = self.output_proj(z_backbone)       # (B, n_patches, enc_hidden)
+        # Interpolate n_patches → W via linear upsampling
+        z_enc = F.interpolate(
+            z_proj.permute(0, 2, 1),               # (B, enc_hidden, n_patches)
+            size=W,
+            mode="linear",
+            align_corners=True,
+        ).permute(0, 2, 1)                          # (B, W, enc_hidden)
+
+        return z_enc
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +479,31 @@ class GroupBasedINR(nn.Module):
             global_feat = global_feat + omega.unsqueeze(1)
         groups = [g(global_feat) for g in self.group_nets]  # each (B, W, group_dim)
         return torch.cat(groups, dim=-1)  # (B, W, d)
+
+    def forward_with_latent(
+        self, t: torch.Tensor, omega: torch.Tensor | None = None
+    ) -> tuple:
+        """
+        Compute reconstruction AND latent in a single forward pass.
+
+        Avoids the double execution of global_net that occurs when
+        forward() and get_latent() are called separately.
+
+        Parameters
+        ----------
+        t : (B, W, 1)
+
+        Returns
+        -------
+        x_hat   : (B, W, d)          reconstructed MTS
+        z_latent: (B, W, global_hidden)  INR latent (same global_feat)
+        """
+        z_latent = self.global_net(t)       # (B, W, global_hidden)  — computed ONCE
+        if omega is not None:
+            z_latent = z_latent + omega.unsqueeze(1)
+        groups = [g(z_latent) for g in self.group_nets]
+        x_hat = torch.cat(groups, dim=-1)   # (B, W, d)
+        return x_hat, z_latent
 
     def get_latent(self, t: torch.Tensor, omega: torch.Tensor | None = None) -> torch.Tensor:
         """

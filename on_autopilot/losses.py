@@ -125,6 +125,51 @@ class TSContrastiveLoss(nn.Module):
 # Reconstruction loss
 # ---------------------------------------------------------------------------
 
+def hf_amplification_loss(
+    z_enc_clean: torch.Tensor,
+    z_enc_aug: torch.Tensor,
+    fc_ratio: float = 0.3,
+    margin: float = 0.5,
+) -> torch.Tensor:
+    """
+    Frequency-domain amplification loss.
+
+    Encourages the HFAmplifierHead to produce embeddings where:
+      - Anomalous (augmented) windows → high R_HF (rich high-frequency energy)
+      - Normal (clean) windows        → low  R_HF (smooth low-frequency energy)
+
+    R_HF(z) = Σ_{f > fc} |FFT(z)|²  /  Σ_{all f} |FFT(z)|²
+
+    Loss = max(0,  R_HF(clean)  -  R_HF(aug)  +  margin)
+
+    Parameters
+    ----------
+    z_enc_clean : (B, W, D) — encoder output for clean normal windows
+    z_enc_aug   : (B, W, D) — encoder output for synthetic anomalous windows
+    fc_ratio    : float — fraction of spectrum considered high-frequency (default 0.3)
+    margin      : float — hinge margin (default 0.5)
+
+    Returns
+    -------
+    loss : scalar Tensor
+    """
+    def r_hf(z: torch.Tensor) -> torch.Tensor:
+        # FFT along time dimension W
+        z_f = torch.fft.rfft(z, dim=1)          # (B, W//2+1, D)
+        power = z_f.abs().pow(2)                 # (B, W//2+1, D)
+        n_freqs = power.shape[1]
+        fc_idx = max(1, int(n_freqs * fc_ratio))
+        hf_power = power[:, fc_idx:, :].mean(dim=(1, 2))    # (B,)
+        total    = power.mean(dim=(1, 2)) + 1e-8             # (B,)
+        return (hf_power / total).mean()                     # scalar
+
+    r_hf_clean = r_hf(z_enc_clean)
+    r_hf_aug   = r_hf(z_enc_aug)
+
+    # Want r_hf_aug >> r_hf_clean; hinge form for stability
+    return F.relu(r_hf_clean - r_hf_aug + margin)
+
+
 def reconstruction_loss(x: torch.Tensor, x_hat: torch.Tensor) -> torch.Tensor:
     """
     MSE between original window x and INR reconstruction x_hat.
